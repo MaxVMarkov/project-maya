@@ -130,7 +130,7 @@ std::vector<int> parse_ids(const std::string& s) {
 
 void usage() {
     std::fprintf(stderr,
-                 "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
+                 "maya-ds4 --pack <model>/maya-ds4 [--model-dir DIR] [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--repeatable] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none] [--dspark-conf F]\n"
                  "           [--suffix-draft N]\n"
@@ -143,6 +143,8 @@ void usage() {
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT)\n"
                  "maya-ds4 --pack <model>/maya-ds4 --pack-info [--expert-profile FILE]   the pack described: no GPU, no "
                  "weights read\n"
+                 "           --model-dir DIR   the weights' folder when ds4.txt names another machine's path (the same pack "
+                 "on both sides)\n"
                  "maya-ds4 --version   the release and the commit it was built from\n"
                  "maya-ds4 --pack ... --profile-run FILE [--profile-out OUT]   an expert profile from a corpus (a line "
                  "of ids each)\n"
@@ -4508,6 +4510,7 @@ int main(int argc, char** argv) {
             return d;
         };
         if (a == "--pack") o.pack = val("--pack");
+        else if (a == "--model-dir") o.model_dir = val("--model-dir");
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
         } else if (a == "--max-context") o.max_context = (int64_t) num("--max-context", 1, 1e12, true);

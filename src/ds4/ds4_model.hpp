@@ -26,6 +26,9 @@ namespace maya::ds4 {
 
 struct Options {
     std::string pack;                 // <model>/maya-ds4
+    // (--model-dir) where the weights are, when ds4.txt's model_dir is another machine's path (a pack written on
+    // Windows names D:\...; the same drive is elsewhere here)
+    std::string model_dir;
     int64_t max_context = 32768;
     std::vector<int> gpus;            // empty: every visible GPU
     int64_t reserve_mib = 600;        // VRAM left free on each GPU

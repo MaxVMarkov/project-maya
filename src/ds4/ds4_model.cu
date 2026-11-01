@@ -514,7 +514,7 @@ struct Pack {
         return m.first;
     }
 
-    bool load(const std::string& d, std::string& err) {
+    bool load(const std::string& d, std::string& err, const std::string& md_override = std::string()) {
         dir = d;
         {
             std::ifstream f(d + "/ds4.txt");
@@ -524,12 +524,15 @@ struct Pack {
             }
             std::string line;
             while (std::getline(f, line)) {
+                // a pack written on Windows is CRLF, and there is no text-mode translation here: "gguf\r"
+                // would parse as not-GGUF and leave the files unmapped (ds4_packinfo's reader strips it too)
+                if (!line.empty() && line.back() == '\r') line.pop_back();
                 const size_t sp = line.find(' ');
                 if (sp == std::string::npos) continue;
                 kv[line.substr(0, sp)] = line.substr(sp + 1);
             }
         }
-        model_dir = str("model_dir");
+        model_dir = md_override.empty() ? str("model_dir") : md_override;
         std::FILE* f = std::fopen((d + "/tensors.txt").c_str(), "r");
         if (f == nullptr) {
             err = d + "/tensors.txt: not found";
@@ -5523,7 +5526,7 @@ struct Model::Impl {
                     front_only = true;
                 }
             }
-        if (!pk.load(o.pack, err)) return false;
+        if (!pk.load(o.pack, err, o.model_dir)) return false;
         // (AMD: the prompt GEMMs' measured kernels) the pack's lt-picks.txt, or MAYA_DS4_LT_STORE's file - empty: none,
         // each start measures its own and keeps them to itself (a pack that must not change: a run's own store instead)
         const char* lt_store = std::getenv("MAYA_DS4_LT_STORE");
