@@ -1344,9 +1344,10 @@ __device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block
 #pragma unroll
             for (int r = 0; r < NR; ++r) acc[r] += dwk<T>(rows[r], kbx, iqs, xk);
         }
-    } else if constexpr (T == 8 || T == 12 || T == 13 || T == 14) {
+    } else if constexpr (T == 8 || T == 12 || T == 13 || T == 14 || T == 20) {
         // Q4_K / Q5_K / Q6_K experts (K-quant GGUFs other than Maya's): no shared-activation form yet - each row
-        // takes the dense GEMV's dot (row_dot), the activation re-read per row
+        // takes the dense GEMV's dot (row_dot), the activation re-read per row.  IQ4_NL (20) rides here too: its
+        // F<> (and the llama.cpp dot) come from glmd_mv_ext.cuh, two half-block calls per 32 values
         for (int k = lane; k < nb * Fm::ipb; k += 32) {
             const int kbx = k / Fm::ipb, iqs = Fm::step * (k % Fm::ipb);
 #pragma unroll
@@ -1393,7 +1394,7 @@ __device__ __forceinline__ float any_row_dot(int type, const void* w, int row, c
         case kTypeBF16: return row_dot_bf16((const uint16_t*) w + (size_t) row * n_in, xf, n_in, lane);
 #define GF_CASE(T) case T: return row_dot<T>((const uint8_t*) w + (size_t) row * rbytes<T>(n_in), (const block_q8_1*) xq, n_in, lane);
         GF_CASE(12) GF_CASE(13) GF_CASE(14) GF_CASE(8) GF_CASE(16) GF_CASE(18) GF_CASE(19) GF_CASE(23) GF_CASE(10) GF_CASE(11)
-        GF_CASE(17) GF_CASE(22) GF_CASE(21) GF_CASE(29)
+        GF_CASE(17) GF_CASE(22) GF_CASE(21) GF_CASE(29) GF_CASE(20)
 #undef GF_CASE
         default: return 0.0f;
     }
@@ -6680,7 +6681,7 @@ bool mv_dsa(const MvJob* jobs, int n, cudaStream_t s, int cfg) { return ext_mv_d
 
 bool moe_supported(int type) {   // moe_gate_up's and moe_down's instantiations
     return type == 8 || type == 10 || type == 11 || type == 12 || type == 13 || type == 14 || type == 16 || type == 17 ||
-           type == 18 || type == 19 || type == 21 || type == 22 || type == 23 || type == 29;
+           type == 18 || type == 19 || type == 20 || type == 21 || type == 22 || type == 23 || type == 29;
 }
 
 int launch_errors() { return g_launch_errors.load(std::memory_order_relaxed) + exl3::launch_errors(); }
@@ -6697,6 +6698,7 @@ size_t row_bytes(int type, int64_t n_in) {
         case 18: return (size_t) (n_in / 256) * sizeof(block_iq3_xxs);
         case 19: return (size_t) (n_in / 256) * sizeof(block_iq1_s);
         case 23: return (size_t) (n_in / 256) * sizeof(block_iq4_xs);
+        case 20: return (size_t) (n_in / 32) * sizeof(block_iq4_nl);
         case 10: return (size_t) (n_in / 256) * sizeof(block_q2_K);
         case 11: return (size_t) (n_in / 256) * sizeof(block_q3_K);
         case 17: return (size_t) (n_in / 256) * sizeof(block_iq2_xs);
@@ -8720,7 +8722,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
 #define GLMF_DN(T) \
         case T: moe_down_kernel<T><<<blocks, 256, 0, s>>>(d, k, n_embd, n_ff, down_off, H, sh_out, out); break;
         GLMF_DN(16) GLMF_DN(18) GLMF_DN(19) GLMF_DN(23) GLMF_DN(10) GLMF_DN(11) GLMF_DN(17) GLMF_DN(22) GLMF_DN(21) GLMF_DN(29)
-        GLMF_DN(12) GLMF_DN(13) GLMF_DN(14) GLMF_DN(8)
+        GLMF_DN(12) GLMF_DN(13) GLMF_DN(14) GLMF_DN(8) GLMF_DN(20)
 #undef GLMF_DN
         default:
             std::fprintf(stderr, "glm_fast moe_down: type %d unsupported\n", d_type);
@@ -9050,14 +9052,14 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
     switch (gu_type) {
 #define GLMF_WGU(T)         case T: moe_win_gu_kernel<T><<<ggu, GU_WARPS * 32, 0, s>>>(w); break;
         GLMF_WGU(16) GLMF_WGU(18) GLMF_WGU(19) GLMF_WGU(23) GLMF_WGU(10) GLMF_WGU(11) GLMF_WGU(17) GLMF_WGU(22)
-        GLMF_WGU(21) GLMF_WGU(29) GLMF_WGU(12) GLMF_WGU(13) GLMF_WGU(14) GLMF_WGU(8)
+        GLMF_WGU(21) GLMF_WGU(29) GLMF_WGU(12) GLMF_WGU(13) GLMF_WGU(14) GLMF_WGU(8) GLMF_WGU(20)
 #undef GLMF_WGU
         default: return false;
     }
     switch (d_type) {
 #define GLMF_WDN(T)         case T: moe_win_down_kernel<T><<<gdn, 256, 0, s>>>(w); break;
         GLMF_WDN(16) GLMF_WDN(18) GLMF_WDN(19) GLMF_WDN(23) GLMF_WDN(10) GLMF_WDN(11) GLMF_WDN(17) GLMF_WDN(22)
-        GLMF_WDN(21) GLMF_WDN(29) GLMF_WDN(12) GLMF_WDN(13) GLMF_WDN(14) GLMF_WDN(8)
+        GLMF_WDN(21) GLMF_WDN(29) GLMF_WDN(12) GLMF_WDN(13) GLMF_WDN(14) GLMF_WDN(8) GLMF_WDN(20)
 #undef GLMF_WDN
         default: return false;
     }
