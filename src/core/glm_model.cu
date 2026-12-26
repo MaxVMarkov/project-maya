@@ -3672,6 +3672,9 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             }
             { cudaError_t e_ = cudaMemcpy((uint8_t*) w_arena_ + at, raw.data(), raw.size(), cudaMemcpyHostToDevice); if (e_ != cudaSuccess) { err = std::string("pack: ") + cudaGetErrorString(e_); return false; } }
             w16_[r.name] = (const uint16_t*) ((uint8_t*) w_arena_ + at);
+            if (t->shape.size() == 2)
+                ws_map_[r.name] = maya::core::WSlot{nullptr, gf::kTypeBF16, w16_[r.name],
+                                                    (int64_t) t->shape[0], (int64_t) t->shape[1]};
             at += ((uint64_t) raw.size() + 255u) & ~(uint64_t) 255u;
             continue;
         }

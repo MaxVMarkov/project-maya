@@ -1116,7 +1116,8 @@ bool Glm5Model::fast_setup(std::string& err) {
         // generous upper bound, carved below
         need = (size_t) (4 * E + 64 + 32 * 26 + 128 + 6 * DI + 4 * 128 + 2 * DI + 2 * g.q_lora + 2 * g.kv_lora +
                          4 * g.idx_key + 64 + (int64_t) g.n_head * g.qk_nope + (int64_t) g.idx_heads * g.idx_key +
-                         max_pools + g.n_sel_max() + 2 * g.n_expert + 2 * FF + 2 * g.n_ff_dense + 2 * E + 64) *
+                         max_pools + g.n_sel_max() + 2 * g.n_expert + 2 * FF + 2 * g.n_ff_dense + 2 * E + 64 +
+                         (int64_t) g.n_head * g.v_head + DI + FF + g.n_ff_dense) *
                    sizeof(float);
         need += (size_t) (E + DI + g.q_lora + (int64_t) g.n_head * g.v_head + FF + 8 * g.n_ff_exp + g.n_ff_dense + E) /
                 32 * q8;
@@ -1163,16 +1164,20 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->cells = (int*) fa_take(at, (size_t) g.n_sel_max());
     F->slot_cells = (int*) fa_take(at, (size_t) g.n_sel_max());
     F->attn_q = fa_take_b(at, (size_t) g.n_head * g.v_head / 32 * q8);
+    F->attn_h = fa_take(at, (size_t) g.n_head * g.v_head);
+    F->gated_h = fa_take(at, DI);
     F->rlog = fa_take(at, g.n_expert);
     F->plog = fa_take(at, g.n_expert);
     F->alog = fa_take(at, (size_t) gf::kAhead * g.n_expert);
     F->sh_out = fa_take(at, E);
     F->sh_g = fa_take(at, FF);
     F->sh_u = fa_take(at, FF);
+    F->sh_h = fa_take(at, FF);
     F->sh_hq = fa_take_b(at, (size_t) FF / 32 * q8);
     F->hq = fa_take_b(at, (size_t) 8 * g.n_ff_exp / 32 * q8);
     F->dg = fa_take(at, g.n_ff_dense);
     F->du = fa_take(at, g.n_ff_dense);
+    F->dh = fa_take(at, g.n_ff_dense);
     F->dhq = fa_take_b(at, (size_t) g.n_ff_dense / 32 * q8);
     F->head_x = fa_take(at, E);
     F->head_xq = fa_take_b(at, (size_t) E / 32 * q8);
@@ -7833,8 +7838,8 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
 #endif
     if (!hip_mla_done)
         gf::mla(F->q, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head, F->attn_q, s, lat_q8_,
-                F->prof_on ? &mla_marks : nullptr, true);
-    gf::MvJob o = {Ly.out.q, F->attn_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type,
+                F->prof_on ? &mla_marks : nullptr, true, F->attn_h);
+    gf::MvJob o = {Ly.out.q, F->attn_q, F->attn_h, F->mixer, nullptr, 1.0f, Ly.out.type,
                    g.n_head * g.v_head, g.n_embd};
     if (!gf::mv(&o, 1, s)) { err = "glm fast: dsa output"; return false; }
     if (F->prof_on) F->mark("dsa_out_mv");
@@ -8085,9 +8090,11 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     if (Ly.exl3) {
         // EXL3: the shared expert's down first (its h is moe_route's q8_1), then the routed experts' gate/up/swiglu
         // and down over the F32 FFN input, summed in plan order with the CPU lane's part and the shared expert
+        const bool sh_b16 = Ly.sh_down.type == gf::kTypeBF16;
         if (Ly.sh_down.q != nullptr) {
-            const gf::MvJob sd = {Ly.sh_down.q, F->sh_hq, nullptr, F->sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs,
-                                  g.n_embd};
+            if (sh_b16) gf::swiglu_f32(F->sh_g, F->sh_u, g.swiglu_shexp, FFs, F->sh_h, s);
+            const gf::MvJob sd = {Ly.sh_down.q, F->sh_hq, sh_b16 ? F->sh_h : nullptr, F->sh_out, nullptr, 1.0f,
+                                  Ly.sh_down.type, FFs, g.n_embd};
             if (!gf::mv(&sd, 1, s)) { err = "glm fast: shared expert down"; return false; }
         }
         maya::kernels::exl3::MoeArgs xa;
@@ -8353,9 +8360,9 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 gf::kda_prep(k, s);
             if (F->prof_on) F->mark("kda_prep");
             gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, pbeta, state_ + kda_S_[(size_t) il], F->g2,
-                        Ly.ssm_norm, g.norm_eps, g.n_head, g.kda_head_dim, F->gated_q, s);
+                        Ly.ssm_norm, g.norm_eps, g.n_head, g.kda_head_dim, F->gated_q, s, F->gated_h);
             if (F->prof_on) F->mark("kda_rec");
-            gf::MvJob o = {Ly.out.q, F->gated_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type, DI, g.n_embd};
+            gf::MvJob o = {Ly.out.q, F->gated_q, F->gated_h, F->mixer, nullptr, 1.0f, Ly.out.type, DI, g.n_embd};
             if (!gf::mv(&o, 1, s)) { err = "glm fast: kda output"; return false; }
             if (F->prof_on) F->mark("kda_out_mv");
         } else {
@@ -8402,8 +8409,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (!gf::mv(j, 2, s)) { err = "glm fast: dense ffn"; return false; }
                 if (F->prof_on) F->mark("dense_gu_mv");
                 gf::swiglu_q8(F->dg, F->du, g.swiglu_shexp, Ly.ffd, F->dhq, s);
+                const bool dn_b16 = Ly.ffn_down.type == gf::kTypeBF16;
+                if (dn_b16) gf::swiglu_f32(F->dg, F->du, g.swiglu_shexp, Ly.ffd, F->dh, s);
                 if (F->prof_on) F->mark("dense_swiglu");
-                gf::MvJob dn = {Ly.ffn_down.q, F->dhq, nullptr, F->ffn, nullptr, 1.0f, Ly.ffn_down.type, Ly.ffd,
+                gf::MvJob dn = {Ly.ffn_down.q, F->dhq, dn_b16 ? F->dh : nullptr, F->ffn, nullptr, 1.0f, Ly.ffn_down.type, Ly.ffd,
                                 g.n_embd};
                 if (!gf::mv(&dn, 1, s)) { err = "glm fast: dense ffn down"; return false; }
                 if (F->prof_on) F->mark("dense_down_mv");

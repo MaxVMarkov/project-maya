@@ -152,7 +152,7 @@ void kda_prep(const KdaPrepArgs& a, cudaStream_t s);
 /// sigmoid(g2)) + q8_1 of the gated output (the attn_output GEMV's input).
 void kda_rec(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw,
              float* state, const float* g2, const float* norm_w, float eps, int n_head, int head_dim,
-             void* out_q8_1, cudaStream_t s);
+             void* out_q8_1, cudaStream_t s, float* out_f32 = nullptr);
 /// Fused multi-token KDA prep + register-resident recurrence for n_tok consecutive window tokens (1..8, head_dim=128).
 void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const float* norm_w, float eps,
              float* tmp, void* out_q8_1, size_t out_stride_bytes, int n_tok, cudaStream_t s);
@@ -254,7 +254,7 @@ struct MlaMarks {
 /// token: the decode's token path - only it takes the take-two split attention MAYA_GLM_MLA_ATTN2 names (as dsa_score).
 void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint16_t* lat, const int* cells, int n_sel,
          int n_head, int qk_nope, int kv_lora, int v_head, void* out_q8_1, cudaStream_t s, bool lat_q8 = false,
-         const MlaMarks* marks = nullptr, bool token = false);
+         const MlaMarks* marks = nullptr, bool token = false, float* out_f32 = nullptr);
 /// The same absorbed MLA in three steps for a verify window (each step mla()'s arithmetic, bit for bit): the head-wise
 /// q_abs = wk_b . q of `ncol` tokens at once (q rows q_stride floats apart, q_abs rows qa_stride), one token's attention
 /// over its selected cells into ctx (n_head x kv_lora; false: not available here - use mla()), and the head-wise
@@ -292,6 +292,8 @@ __host__ __device__ constexpr inline int lat8_rec_bytes(int kv_lora) { return kv
 
 /// SwiGLU with GLM's clamp (gate above, up both sides) and the q8_1 of h, n values.
 void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq, cudaStream_t s);
+/// The same SwiGLU as F32 (a BF16 down projection's float activation).
+void swiglu_f32(const float* gate, const float* up, float limit, int n, float* h, cudaStream_t s);
 
 // ---------------------------------------------------------------- the routed experts
 //

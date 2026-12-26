@@ -214,12 +214,45 @@ class Plan:
         """The floats added since index n0 go into maya-exl3.gguf but not into index.txt / dense.bin."""
         self.floats[n0:] = [(n, sh, ty + ":gguf", fn) for n, sh, ty, fn in self.floats[n0:]]
 
+    def _dense_weight(self, gname: str, hf: str, rows=None):
+        """An unquantized HF projection (.weight, no .trellis): a BF16 dense row, in GGUF layout."""
+        st = self.st
+        name = hf + ".weight"
+        _, dt, shp, _, _ = st.t[name]
+        if len(shp) != 2:
+            raise SystemExit("%s: unquantized tensor shape %s is not a matrix" % (name, shp))
+        r0, r1 = (0, shp[0]) if rows is None else rows
+        gs = [shp[1], r1 - r0]
+        if dt == "BF16":
+            if rows is None:
+                fn = lambda name=name: memoryview(st.raw(name))
+            else:
+                row_b = shp[1] * 2
+                fn = lambda name=name, r0=r0, r1=r1, row_b=row_b: memoryview(st.raw(name))[r0 * row_b:r1 * row_b]
+            self.floats.append((gname, gs, "BF16RAW", fn))
+        elif dt in ("F16", "F32"):
+            def fn(name=name, r0=r0, r1=r1, split=rows is not None):
+                a = st.f32(name)
+                return a[r0:r1] if split else a
+            self.floats.append((gname, gs, "BF16", fn))
+        else:
+            raise SystemExit("%s: unquantized tensor is %s, not a float type" % (name, dt))
+
     def mat(self, gname: str, hf: str):
         st = self.st
+        if not st.has(hf + ".trellis") and st.has(hf + ".weight"):
+            if gname.endswith("attn_qkv.weight"):
+                shp = st.t[hf + ".weight"][2]
+                if len(shp) == 2 and shp[0] % 3 == 0:
+                    third = shp[0] // 3
+                    for i, q in enumerate("qkv"):
+                        self._dense_weight(gname.replace("attn_qkv", "attn_" + q), hf,
+                                           (i * third, (i + 1) * third))
+                    return
+            self._dense_weight(gname, hf)
+            return
         if not st.has(hf + ".trellis"):
-            if st.has(hf + ".weight"):
-                raise SystemExit("%s is stored unquantized; the packer expects it as EXL3" % hf)
-            raise SystemExit("%s: no tensor %s.trellis" % (gname, hf))
+            raise SystemExit("%s: no tensor %s.trellis or %s.weight" % (gname, hf, hf))
         if not st.has(hf + ".suh") or not st.has(hf + ".svh"):
             raise SystemExit("%s: EXL3 without suh/svh (an old packed-sign checkpoint); not supported" % hf)
         kt, nt, w = st.t[hf + ".trellis"][2]
@@ -253,7 +286,11 @@ class Plan:
                 self.f32(P + "hc_%s_base.weight" % s, None, g(H + "hc_%s_base" % s))
                 self.f32(P + "hc_%s_scale.weight" % s, None, g(H + "hc_%s_scale" % s))
             if il < n_layers and t["layer_types"][il] == "linear_attention":
-                self.mat(P + "attn_qkv.weight", A + "qkv_proj")
+                if st.has(A + "qkv_proj.trellis") or st.has(A + "qkv_proj.weight"):
+                    self.mat(P + "attn_qkv.weight", A + "qkv_proj")
+                else:
+                    for part in "qkv":
+                        self.mat(P + "attn_%s.weight" % part, A + "%s_proj" % part)
                 self.mat(P + "attn_output.weight", A + "o_proj")
                 self.f32(P + "ssm_a", None, lambda A=A: -np.exp(st.f32(A + "A_log").reshape(-1)[:n_head]))
                 self.f32(P + "ssm_dt.bias", None, g(A + "dt_bias"))
@@ -519,6 +556,22 @@ def write_all(plan: Plan, d: pathlib.Path, out: pathlib.Path, t: dict, nextn: in
             continue
         gguf_only = ty.endswith(":gguf")
         ty = ty.split(":")[0]
+        if ty == "BF16RAW":
+            data = fn()
+            if isinstance(data, np.ndarray):
+                data = data.view(np.uint8).reshape(-1)
+            else:
+                mv = memoryview(data)
+                data = mv.cast("B") if mv.format != "B" else mv
+            gs = list(shape)
+            tensors.append((name, gs, "BF16", data))
+            if gguf_only:
+                continue
+            ne0 = gs[0] * gs[1] if len(gs) >= 3 else gs[0]
+            ne1 = gs[2] if len(gs) >= 3 else (gs[1] if len(gs) > 1 else 0)
+            rows.append([name, "0", "4", "", str(len(data)), "0", str(len(data)), str(ne0), str(ne1), "0", "0", "1"] +
+                        ["0"] * 7)
+            continue
         a = np.ascontiguousarray(fn(), dtype=np.float32)
         gs = gguf_shape(a.shape, shape)
         if ty == "BF16":
@@ -650,9 +703,12 @@ def check(plan: Plan, d: pathlib.Path, ref: pathlib.Path, n_cols: int) -> int:
         if fn is None or name not in R:
             continue
         ty = ty.split(":")[0]
-        a = np.ascontiguousarray(fn(), dtype=np.float32).reshape(-1)
-        if ty == "BF16":
-            a = (to_bf16(a)[0].astype(np.uint32) << 16).view(np.float32)
+        if ty == "BF16RAW":
+            a = (np.frombuffer(fn(), dtype="<u2").astype(np.uint32) << 16).view(np.float32).reshape(-1)
+        else:
+            a = np.ascontiguousarray(fn(), dtype=np.float32).reshape(-1)
+            if ty == "BF16":
+                a = (to_bf16(a)[0].astype(np.uint32) << 16).view(np.float32)
         b = ref_rows(name).reshape(-1)
         if a.size != b.size:
             print("  %-40s size %d vs %d  FAIL" % (name, a.size, b.size))
@@ -743,7 +799,10 @@ def main() -> int:
     nextn = int(t.get("num_nextn_predict_layers", 0) or 0)
     mtp = nextn > 0 and not a.no_mtp and st.has("model.language_model.layers.%d.eh_proj.trellis" % t["num_hidden_layers"])
     if nextn > 0 and not mtp and not a.no_mtp:
-        print("note: the config names a NextN block but the files do not carry it - packed without MTP")
+        if st.has("model.language_model.layers.%d.eh_proj.weight" % t["num_hidden_layers"]):
+            print("note: the config names a NextN block, but its eh_proj is unquantized (BF16) - packed without MTP")
+        else:
+            print("note: the config names a NextN block but the files do not carry it - packed without MTP")
     plan.build(mtp=mtp)
     if a.check:
         rc = check(plan, d, pathlib.Path(a.check).expanduser().absolute(), a.check_rows)
